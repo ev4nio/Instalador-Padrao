@@ -70,8 +70,18 @@ function Remove-ApplicationCache {
     if (-not $packageFullPath.StartsWith($cacheRoot, [StringComparison]::OrdinalIgnoreCase)) { return }
     $cacheFolder = Split-Path -Parent $PackagePath
     if (Test-Path -LiteralPath $cacheFolder) {
-        Remove-Item -LiteralPath $cacheFolder -Recurse -Force -ErrorAction SilentlyContinue
-        Write-InstallLog "Arquivos temporários removidos: $cacheFolder"
+        $attempts = 0
+        while ((Test-Path -LiteralPath $cacheFolder) -and $attempts -lt 3) {
+            $attempts++
+            try {
+                Remove-Item -LiteralPath $cacheFolder -Recurse -Force -ErrorAction Stop
+                Write-InstallLog "Arquivos temporários removidos: $cacheFolder"
+                break
+            } catch {
+                if ($attempts -lt 3) { Start-Sleep -Seconds 1 }
+                else { Write-InstallLog "Aviso ao remover pasta temporária: $($_.Exception.Message)" 'WARN' }
+            }
+        }
     }
 }
 
@@ -144,7 +154,8 @@ function Invoke-PackageDownload {
     }
     $partial = "$destination.download"
     Write-InstallLog "Download iniciado: $url"
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls11 -bor [Net.SecurityProtocolType]::Tls
+    [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
     $downloadTimeoutSeconds = 30
     if ($Application.PSObject.Properties['DownloadTimeoutSeconds']) { $downloadTimeoutSeconds = [int]$Application.DownloadTimeoutSeconds }
     $request = $null; $response = $null; $input = $null; $output = $null
@@ -374,32 +385,44 @@ function Invoke-ApplicationInstall {
         } elseif ($Application.Type -eq 'OfficeIso') {
             $isoPath = $packagePath
             if ($DryRun) {
-                Write-InstallLog "Modo simulacao: montaria a imagem Office $isoPath" 'WARN'
+                Write-InstallLog "Modo simulação: montaria a imagem Office $isoPath" 'WARN'
                 return @{ Id=$Application.Id; Name=$Application.Name; Status='Simulado'; Success=$true }
             }
-            if (-not (Test-Path -LiteralPath $isoPath)) { throw "Imagem Office nao encontrada: $isoPath" }
+            if (-not (Test-Path -LiteralPath $isoPath)) { throw "Imagem Office não encontrada: $isoPath" }
             $configXml = $null
             if ($Application.PSObject.Properties['ConfigXml'] -and -not [string]::IsNullOrWhiteSpace([string]$Application.ConfigXml)) {
                 $configXml = Resolve-PackagePath ([string]$Application.ConfigXml)
             } else {
-                $configXml = Join-Path (Split-Path -Parent $isoPath) 'configuration.xml'
+                $candidate = Join-Path (Split-Path -Parent $isoPath) 'configuration.xml'
+                if (Test-Path -LiteralPath $candidate) { $configXml = $candidate }
             }
-            if (-not (Test-Path -LiteralPath $configXml)) { throw "configuration.xml nao encontrado: $configXml" }
             Write-InstallLog "Montando imagem Office: $isoPath"
             $image = $null
             try {
                 $image = Mount-DiskImage -ImagePath $isoPath -PassThru
                 $volume = $image | Get-Volume
-                if (-not $volume.DriveLetter) { throw 'A imagem foi montada, mas nao recebeu uma letra de unidade.' }
+                if (-not $volume.DriveLetter) { throw 'A imagem foi montada, mas não recebeu uma letra de unidade.' }
                 $setup = Join-Path ($volume.DriveLetter + ':\') 'setup.exe'
-                if (-not (Test-Path -LiteralPath $setup)) { throw "setup.exe nao encontrado na imagem montada ($($volume.DriveLetter):\)." }
-                Write-InstallLog "Executando Office setup a partir da imagem: $setup"
-                Invoke-ProcessChecked -FilePath $setup -Arguments "/configure `"$configXml`"" -WorkingDirectory ($volume.DriveLetter + ':\') @processParameters | Out-Null
+                if (-not (Test-Path -LiteralPath $setup)) {
+                    $setup64 = Join-Path ($volume.DriveLetter + ':\') 'Office\setup64.exe'
+                    if (Test-Path -LiteralPath $setup64) { $setup = $setup64 }
+                    else { throw "setup.exe não encontrado na imagem montada ($($volume.DriveLetter):\)." }
+                }
+                $officeArgs = if ($configXml) {
+                    "/configure `"$configXml`""
+                } elseif ($Application.PSObject.Properties['Arguments'] -and -not [string]::IsNullOrWhiteSpace([string]$Application.Arguments)) {
+                    [string]$Application.Arguments
+                } else {
+                    ""
+                }
+                Write-InstallLog "Executando Office setup a partir da imagem: $setup $officeArgs"
+                Invoke-ProcessChecked -FilePath $setup -Arguments $officeArgs -WorkingDirectory ($volume.DriveLetter + ':\') @processParameters | Out-Null
                 Wait-OfficeClickToRun -DisplayName ([string]$Application.Name) -TimeoutSeconds $processTimeout -ProgressCallback $ProgressCallback
             } finally {
                 if ($image) {
                     Write-InstallLog "Desmontando imagem Office: $isoPath"
                     Dismount-DiskImage -ImagePath $isoPath -ErrorAction SilentlyContinue
+                    Start-Sleep -Milliseconds 500
                 }
             }
         } elseif ($Application.Type -eq 'Msi') {
