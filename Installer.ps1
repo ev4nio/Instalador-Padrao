@@ -34,7 +34,7 @@ function Test-IsAdministrator {
 
 function Request-Elevation {
     if (Test-IsAdministrator) { return }
-    $arguments = @('-NoProfile','-ExecutionPolicy','Bypass','-File',('"{0}"' -f $PSCommandPath),'-Elevated')
+    $arguments = @('-NoProfile','-STA','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File',('"{0}"' -f $PSCommandPath),'-Elevated')
     if ($Silent) { $arguments += @('-Silent','-Profile',$Profile) }
     if ($Applications) { $arguments += @('-Applications',('"{0}"' -f ($Applications -join ','))) }
     if ($DryRun) { $arguments += '-DryRun' }
@@ -70,8 +70,18 @@ function Remove-ApplicationCache {
     if (-not $packageFullPath.StartsWith($cacheRoot, [StringComparison]::OrdinalIgnoreCase)) { return }
     $cacheFolder = Split-Path -Parent $PackagePath
     if (Test-Path -LiteralPath $cacheFolder) {
-        Remove-Item -LiteralPath $cacheFolder -Recurse -Force -ErrorAction SilentlyContinue
-        Write-InstallLog "Arquivos temporários removidos: $cacheFolder"
+        $attempts = 0
+        while ((Test-Path -LiteralPath $cacheFolder) -and $attempts -lt 3) {
+            $attempts++
+            try {
+                Remove-Item -LiteralPath $cacheFolder -Recurse -Force -ErrorAction Stop
+                Write-InstallLog "Arquivos temporários removidos: $cacheFolder"
+                break
+            } catch {
+                if ($attempts -lt 3) { Start-Sleep -Seconds 1 }
+                else { Write-InstallLog "Aviso ao remover pasta temporária: $($_.Exception.Message)" 'WARN' }
+            }
+        }
     }
 }
 
@@ -111,6 +121,13 @@ function Invoke-PackageDownload {
     $source = Resolve-PackagePath ([string]$Application.Path)
     $destination = Get-ApplicationCachePath $Application
     $url = [string]$Application.DownloadUrl
+    # Prefere o pacote local quando ele existe; so baixa se nao houver arquivo local.
+    $forceDownload = $Application.PSObject.Properties['ForceDownload'] -and [bool]$Application.ForceDownload
+    if (-not $DryRun -and -not $forceDownload -and -not [string]::IsNullOrWhiteSpace($url) -and (Test-Path -LiteralPath $source)) {
+        Write-InstallLog "Usando pacote local (download dispensado): $source"
+        if ($ProgressCallback) { & $ProgressCallback "Pacote local pronto: $($Application.Name)" 100 }
+        return $source
+    }
     if ([string]::IsNullOrWhiteSpace($url)) {
         if ($DryRun) {
             Write-InstallLog "Modo simulação: usaria o pacote local $source" 'WARN'
@@ -144,10 +161,13 @@ function Invoke-PackageDownload {
     }
     $partial = "$destination.download"
     Write-InstallLog "Download iniciado: $url"
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    # TLS 1.2 (e 1.3 quando disponivel). A validacao de certificado fica ATIVA: os arquivos baixados rodam como administrador.
+    $protocols = [Net.SecurityProtocolType]::Tls12
+    try { $protocols = $protocols -bor [Net.SecurityProtocolType]'Tls13' } catch {}
+    [Net.ServicePointManager]::SecurityProtocol = $protocols
     $downloadTimeoutSeconds = 30
     if ($Application.PSObject.Properties['DownloadTimeoutSeconds']) { $downloadTimeoutSeconds = [int]$Application.DownloadTimeoutSeconds }
-    $request = $null; $response = $null; $input = $null; $output = $null
+    $request = $null; $response = $null; $netStream = $null; $output = $null
     try {
         $request = [Net.HttpWebRequest]::Create($url)
         $request.UserAgent = 'InstaladorPadrao/1.1'
@@ -156,11 +176,11 @@ function Invoke-PackageDownload {
         $request.ReadWriteTimeout = $downloadTimeoutSeconds * 1000
         $response = $request.GetResponse()
         $total = [long]$response.ContentLength
-        $input = $response.GetResponseStream()
+        $netStream = $response.GetResponseStream()
         $output = [IO.File]::Open($partial,[IO.FileMode]::Create,[IO.FileAccess]::Write,[IO.FileShare]::None)
         $buffer = New-Object byte[] (1024KB)
         $downloaded = [long]0; $watch = [Diagnostics.Stopwatch]::StartNew(); $lastUpdate = [TimeSpan]::Zero
-        while (($read = $input.Read($buffer,0,$buffer.Length)) -gt 0) {
+        while (($read = $netStream.Read($buffer,0,$buffer.Length)) -gt 0) {
             $output.Write($buffer,0,$read); $downloaded += $read
             if (($watch.Elapsed - $lastUpdate).TotalMilliseconds -ge 200) {
                 $speed = if ($watch.Elapsed.TotalSeconds -gt 0) { ($downloaded / 1MB) / $watch.Elapsed.TotalSeconds } else { 0 }
@@ -183,7 +203,7 @@ function Invoke-PackageDownload {
         throw $friendly
     } finally {
         if ($output) { $output.Dispose() }
-        if ($input) { $input.Dispose() }
+        if ($netStream) { $netStream.Dispose() }
         if ($response) { $response.Dispose() }
         if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue }
     }
@@ -221,11 +241,11 @@ function Test-ApplicationInstalled {
             }
         }
     }
-    if ($Application.DetectionPath) {
+    if ($Application.PSObject.Properties['DetectionPath'] -and $Application.DetectionPath) {
         $path = [Environment]::ExpandEnvironmentVariables([string]$Application.DetectionPath)
         if (Test-Path -Path $path) { return $true }
     }
-    if ($Application.DetectionDisplayName) {
+    if ($Application.PSObject.Properties['DetectionDisplayName'] -and $Application.DetectionDisplayName) {
         $roots = @(
             'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
             'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -308,7 +328,10 @@ function Invoke-ProcessChecked {
     while (-not $process.WaitForExit(1000)) {
         $elapsedSeconds = [int]$watch.Elapsed.TotalSeconds
         if ($elapsedSeconds -ge $TimeoutSeconds) {
-            throw "A instalação de $DisplayName excedeu o limite de $TimeoutSeconds segundos. O processo não foi encerrado automaticamente."
+            Write-InstallLog "Tempo limite excedido; encerrando $DisplayName (PID $($process.Id)) e processos filhos." 'WARN'
+            try { & taskkill.exe /PID $process.Id /T /F 2>&1 | Out-Null } catch {}
+            try { if (-not $process.HasExited) { $process.Kill() } } catch {}
+            throw "A instalação de $DisplayName excedeu o limite de $TimeoutSeconds segundos e foi encerrada."
         }
         if ($ProgressCallback) {
             $elapsedText = '{0:mm\:ss}' -f $watch.Elapsed
@@ -374,32 +397,44 @@ function Invoke-ApplicationInstall {
         } elseif ($Application.Type -eq 'OfficeIso') {
             $isoPath = $packagePath
             if ($DryRun) {
-                Write-InstallLog "Modo simulacao: montaria a imagem Office $isoPath" 'WARN'
+                Write-InstallLog "Modo simulação: montaria a imagem Office $isoPath" 'WARN'
                 return @{ Id=$Application.Id; Name=$Application.Name; Status='Simulado'; Success=$true }
             }
-            if (-not (Test-Path -LiteralPath $isoPath)) { throw "Imagem Office nao encontrada: $isoPath" }
+            if (-not (Test-Path -LiteralPath $isoPath)) { throw "Imagem Office não encontrada: $isoPath" }
             $configXml = $null
             if ($Application.PSObject.Properties['ConfigXml'] -and -not [string]::IsNullOrWhiteSpace([string]$Application.ConfigXml)) {
                 $configXml = Resolve-PackagePath ([string]$Application.ConfigXml)
             } else {
-                $configXml = Join-Path (Split-Path -Parent $isoPath) 'configuration.xml'
+                $candidate = Join-Path (Split-Path -Parent $isoPath) 'configuration.xml'
+                if (Test-Path -LiteralPath $candidate) { $configXml = $candidate }
             }
-            if (-not (Test-Path -LiteralPath $configXml)) { throw "configuration.xml nao encontrado: $configXml" }
             Write-InstallLog "Montando imagem Office: $isoPath"
             $image = $null
             try {
                 $image = Mount-DiskImage -ImagePath $isoPath -PassThru
                 $volume = $image | Get-Volume
-                if (-not $volume.DriveLetter) { throw 'A imagem foi montada, mas nao recebeu uma letra de unidade.' }
+                if (-not $volume.DriveLetter) { throw 'A imagem foi montada, mas não recebeu uma letra de unidade.' }
                 $setup = Join-Path ($volume.DriveLetter + ':\') 'setup.exe'
-                if (-not (Test-Path -LiteralPath $setup)) { throw "setup.exe nao encontrado na imagem montada ($($volume.DriveLetter):\)." }
-                Write-InstallLog "Executando Office setup a partir da imagem: $setup"
-                Invoke-ProcessChecked -FilePath $setup -Arguments "/configure `"$configXml`"" -WorkingDirectory ($volume.DriveLetter + ':\') @processParameters | Out-Null
+                if (-not (Test-Path -LiteralPath $setup)) {
+                    $setup64 = Join-Path ($volume.DriveLetter + ':\') 'Office\setup64.exe'
+                    if (Test-Path -LiteralPath $setup64) { $setup = $setup64 }
+                    else { throw "setup.exe não encontrado na imagem montada ($($volume.DriveLetter):\)." }
+                }
+                $officeArgs = if ($configXml) {
+                    "/configure `"$configXml`""
+                } elseif ($Application.PSObject.Properties['Arguments'] -and -not [string]::IsNullOrWhiteSpace([string]$Application.Arguments)) {
+                    [string]$Application.Arguments
+                } else {
+                    ""
+                }
+                Write-InstallLog "Executando Office setup a partir da imagem: $setup $officeArgs"
+                Invoke-ProcessChecked -FilePath $setup -Arguments $officeArgs -WorkingDirectory ($volume.DriveLetter + ':\') @processParameters | Out-Null
                 Wait-OfficeClickToRun -DisplayName ([string]$Application.Name) -TimeoutSeconds $processTimeout -ProgressCallback $ProgressCallback
             } finally {
                 if ($image) {
                     Write-InstallLog "Desmontando imagem Office: $isoPath"
                     Dismount-DiskImage -ImagePath $isoPath -ErrorAction SilentlyContinue
+                    Start-Sleep -Milliseconds 500
                 }
             }
         } elseif ($Application.Type -eq 'Msi') {
@@ -846,6 +881,7 @@ function Show-MainWindow {
 
     $script:checkBoxes = @{}
     $script:isDarkMode  = $false
+    $script:isInstalling = $false
 
     # ── Alternar Tema (Modo Claro / Modo Escuro) ──
     $applyTheme = {
@@ -981,24 +1017,50 @@ function Show-MainWindow {
         $progress.Value    = 5
         $percentLabel.Text = '5%'
 
-        $callback = {
-            param($text, $percent)
-            $statusText.Text    = $text
-            $pVal               = [Math]::Min(99,[Math]::Max(0,$percent))
-            $progress.Value     = $pVal
-            $percentLabel.Text  = "$([int]$pVal)%"
-            $window.Dispatcher.Invoke([Action]{}, [Windows.Threading.DispatcherPriority]::Background)
+        # A instalacao roda em um runspace separado; a UI so le o estado compartilhado (nao trava).
+        $ast = [Management.Automation.Language.Parser]::ParseFile($PSCommandPath,[ref]$null,[ref]$null)
+        $defs = $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ne 'Show-MainWindow' }, $false)
+        $funcText = ($defs | ForEach-Object { $_.Extent.Text }) -join "`n"
+
+        $script:sync = [hashtable]::Synchronized(@{ Text = 'Preparando...'; Percent = 5; Done = $false; Results = @(); Error = $null })
+        $rs = [runspacefactory]::CreateRunspace()
+        $rs.ApartmentState = 'MTA'
+        $rs.Open()
+        $vars = @{
+            sync = $script:sync; ScriptRoot = $ScriptRoot; ConfigPath = $ConfigPath; LogRoot = $LogRoot
+            DryRun = [bool]$script:DryRun; Profile = 'Normal'; Config = $script:Config; CacheRoot = $script:CacheRoot
+            LogFile = $script:LogFile; funcText = $funcText; selectedIds = @($selected | ForEach-Object { [string]$_.Id })
         }
+        foreach ($k in $vars.Keys) { $rs.SessionStateProxy.SetVariable($k, $vars[$k]) }
+        $script:installPs = [powershell]::Create()
+        $script:installPs.Runspace = $rs
+        [void]$script:installPs.AddScript({
+            Set-StrictMode -Version Latest
+            $ErrorActionPreference = 'Stop'
+            $global:Config = $Config; $global:CacheRoot = $CacheRoot; $global:LogFile = $LogFile
+            . ([scriptblock]::Create($funcText))
+            try {
+                $cb = { param($t, $p) $sync.Text = $t; $sync.Percent = $p }
+                $apps = @(Get-ProfileApplications 'Normal' | Where-Object { $_.Id -in $selectedIds })
+                $sync.Results = @(Start-Installation -Applications $apps -StatusCallback $cb)
+            } catch {
+                $sync.Error = $_.Exception.Message
+                try { Write-InstallLog $_.Exception.ToString() 'ERROR' } catch {}
+            } finally {
+                $sync.Done = $true
+            }
+        })
 
-        $results = Start-Installation -Applications $selected -StatusCallback $callback
-
-        $progress.Value    = 100
-        $percentLabel.Text = '100%'
-
-        $installButton.IsEnabled = $true
-        $selectAllBtn.IsEnabled  = $true
-        $clearAllBtn.IsEnabled   = $true
-
+        $script:finish = {
+            $results = @($script:sync.Results)
+            $progress.Value    = 100
+            $percentLabel.Text = '100%'
+            $installButton.IsEnabled = $true
+            $selectAllBtn.IsEnabled  = $true
+            $clearAllBtn.IsEnabled   = $true
+            $closeButton.IsEnabled   = $true
+            $script:isInstalling     = $false
+            $resultItems.Children.Clear()
         # Resultado inline
         $resultPanel.Visibility = [Windows.Visibility]::Visible
         foreach ($r in $results) {
@@ -1016,15 +1078,42 @@ function Show-MainWindow {
             $resultItems.Children.Add($row) | Out-Null
         }
 
-        $failed = @($results | Where-Object { -not $_.Success })
-        if ($failed.Count) {
-            $statusText.Text = "Finalizado com $($failed.Count) falha(s). Consulte o log."
-        } else {
-            $statusText.Text = 'Instalacao concluida com sucesso.'
+            $failed = @($results | Where-Object { -not $_.Success })
+            if ($script:sync.Error) {
+                $statusText.Text = "Erro durante a instalacao: $($script:sync.Error)"
+            } elseif ($failed.Count) {
+                $statusText.Text = "Finalizado com $($failed.Count) falha(s). Consulte o log."
+            } else {
+                $statusText.Text = 'Instalacao concluida com sucesso.'
+            }
+            $script:installPs.Runspace.Dispose(); $script:installPs.Dispose()
         }
+
+        $script:isInstalling   = $true
+        $closeButton.IsEnabled = $false
+        $script:uiTimer = [Windows.Threading.DispatcherTimer]::new()
+        $script:uiTimer.Interval = [TimeSpan]::FromMilliseconds(250)
+        $script:uiTimer.Add_Tick({
+            $pVal = [Math]::Min(99,[Math]::Max(0,[double]$script:sync.Percent))
+            $statusText.Text   = [string]$script:sync.Text
+            $progress.Value    = $pVal
+            $percentLabel.Text = "$([int]$pVal)%"
+            if ($script:sync.Done) {
+                $script:uiTimer.Stop()
+                & $script:finish
+            }
+        })
+        $script:uiTimer.Start()
+        [void]$script:installPs.BeginInvoke()
     })
 
     $window.Add_Closing({
+        param($sender, $e)
+        if ($script:isInstalling) {
+            $e.Cancel = $true
+            [Windows.MessageBox]::Show('Aguarde o fim da instalacao antes de fechar.','Instalador Padrao','OK','Warning') | Out-Null
+            return
+        }
         Remove-AllApplicationCache
     })
 
